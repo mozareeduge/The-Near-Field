@@ -1,5 +1,5 @@
 # Backlog: The Near Field
-Now: live app and 39 tests are green; next is Version A packaging of the nearby-narrative skill (docs only), while 2 uncommitted Round-4 edits wait for a decision (2026-12-09)
+Now: Worker deployed with LLM/API hard timeouts (fixes indefinite api/gather hang); web changes (API timeouts + orientation intro + identity) committed and pushed but GitHub Pages deployment blocked by account billing; next is Version A packaging of the nearby-narrative skill (docs only)
 
 ## Open (top = next)
 ### S1 Skill v7.1.1: trigger description, evals, INSTALL, CHANGELOG, TRACEABILITY (plan Version A, tasks A1-A4)
