@@ -1,5 +1,6 @@
 import { handleGather, handleMovement, handleSynthesize, type RuntimeEnv } from './round2.ts';
 import { RateLimiter, DEFAULT_RATE_LIMIT_MAX, DEFAULT_RATE_LIMIT_WINDOW_S } from './rate-limit.ts';
+import { assertApprovedRouteAvailable, gatewayCredentials } from './prism.ts';
 export { RateLimiter };
 
 interface Env extends RuntimeEnv {
@@ -8,6 +9,8 @@ interface Env extends RuntimeEnv {
   RATE_LIMITER?: DurableObjectNamespace;
   RATE_LIMIT_MAX?: string;
   RATE_LIMIT_WINDOW_S?: string;
+  PRISM_BASE_URL?: string;
+  PRISM_API_KEY?: string;
 }
 
 // Cloudflare Workers deployments must set ALLOWED_ORIGINS (comma-separated
@@ -157,15 +160,39 @@ async function searchNominatim(query: string, proximity?: string): Promise<Searc
   // identifying User-Agent and max 1 req/s — the worker's rate limiter already
   // bounds the request rate per client.
   const params = new URLSearchParams({
-    q: query, format: 'jsonv2', limit: '6', addressdetails: '0'
+    q: query, format: 'jsonv2', limit: '8', addressdetails: '0'
   });
-  if (proximity) params.set('viewboxes', '');
+  // Viewport bias: the client sends `proximity` as "lon,lat" (the map center).
+  // A ~2° box around it (±0.25° lat / ±2° lon ≈ a wide region) makes results
+  // near the viewed area win without ever excluding distant matches — the
+  // bias is soft, not a filter. (2026-09-07: previously an empty `viewboxes`
+  // param was sent, so the viewport bias was dead code.)
+  if (proximity) {
+    const [lonS, latS] = proximity.split(',').map(s => Number(s.trim()));
+    if (Number.isFinite(latS) && Number.isFinite(lonS)) {
+      const dLat = 0.25, dLon = 2;
+      params.set('viewbox', `${(lonS - dLon).toFixed(4)},${(latS + dLat).toFixed(4)},${(lonS + dLon).toFixed(4)},${(latS - dLat).toFixed(4)}`);
+      params.set('bounded', '0');
+    }
+  }
   const res = await fetch(`https://nominatim.openstreetmap.org/search?${params}`, {
     headers: { 'User-Agent': 'NearbyField/2.0 (https://mozareeduge.github.io/The-Near-Field/)' }
   });
   if (!res.ok) throw new Error(`Nominatim search failed: ${res.status}`);
   const data = await res.json() as Array<Record<string, unknown>>;
-  return data.map((f): SearchResult => {
+  // Deterministic rational order: nominatim importance first (major places
+  // above minor same-named POIs), then type weight (cities above roads/POIs),
+  // then place_id for stability. (2026-09-07: raw provider order previously
+  // let minor POIs crowd out the settlement the searcher meant.)
+  const typeWeight = (f: Record<string, unknown>): number => {
+    const type = String(f.type || ''), category = String(f.category || '');
+    if (['city', 'town', 'village', 'municipality'].includes(type)) return 0;
+    if (type === 'administrative' || category === 'boundary') return 1;
+    if (['suburb', 'neighbourhood', 'quarter'].includes(type)) return 2;
+    if (category === 'natural') return 3;
+    return 4; // roads, buildings, POIs last
+  };
+  const mapped = data.map((f): SearchResult & { importance: number; typeW: number } => {
     const lat = Number(f.lat), lon = Number(f.lon);
     const category = String(f.category || ''), type = String(f.type || '');
     const granularity = ['city', 'town', 'village', 'administrative'].includes(type) ? 'locality'
@@ -187,9 +214,17 @@ async function searchNominatim(query: string, proximity?: string): Promise<Searc
         intermediateRegion: parts.length > 1 ? parts[parts.length - 2] : null,
         country: parts.length > 0 ? parts[parts.length - 1] : null
       },
-      provider: 'nominatim'
+      provider: 'nominatim',
+      importance: Number(f.importance) || 0,
+      typeW: typeWeight(f)
     };
   });
+  mapped.sort((a, b) =>
+    b.importance - a.importance ||
+    a.typeW - b.typeW ||
+    String(a.id).localeCompare(String(b.id))
+  );
+  return mapped.slice(0, 6).map(({ importance: _i, typeW: _t, ...r }) => r);
 }
 
 async function searchWikipediaCoordinates(query: string): Promise<SearchResult[]> {
@@ -450,7 +485,7 @@ export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: corsHeadersFor(request, env) });
     const url = new URL(request.url);
-    if (url.pathname === '/health') return json(request, env, { ok: true, round: 2, ai: Boolean(env.AI), routing: Boolean(env.ORS_API_KEY), rateLimited: Boolean(env.RATE_LIMITER) });
+    if (url.pathname === '/health') return json(request, env, { ok: true, round: 2, ai: Boolean(env.AI), routing: Boolean(env.ORS_API_KEY), rateLimited: Boolean(env.RATE_LIMITER), prism: Boolean(gatewayCredentials(env)) });
     if (url.pathname.startsWith('/api/')) {
       const limited = await rateLimitResponse(request, env, url);
       if (limited) return limited;

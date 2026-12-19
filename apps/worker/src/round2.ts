@@ -1,3 +1,5 @@
+import { prismCall, PrismError, policyFor, gatewayCredentials, assertApprovedRouteAvailable, buildTraceRecord, type PrismSuccessResponse, type ProviderClass, type TraceRecord } from './prism.ts';
+
 export type Coordinate = { lat: number; lon: number };
 export type CandidatePage = {
   candidate_id: string; pageid: number; title: string; url: string;
@@ -52,6 +54,11 @@ export interface RuntimeEnv {
   SYNTHESIZER_MODEL?: string;
   ORS_API_KEY?: string;
   ALLOWED_ORIGINS?: string;
+  // mozare-prism gateway. When set, the Worker routes all model calls through
+  // the gateway instead of calling providers directly. Provider credentials
+  // and fallback policy live on the gateway, never in this Worker.
+  PRISM_BASE_URL?: string;
+  PRISM_API_KEY?: string;
 }
 
 export const NINEROUTER_DEFAULT_MODEL = 'oc/muse-spark-1.3-contributor-free';
@@ -520,106 +527,243 @@ async function readSseStream(res: Response): Promise<{ text: string; usage: unkn
 
 // One LLM attempt: build the request for the active provider and normalize the
 // response into { parsed, usage, provider, model }.
+// Every provider call is wrapped in a hard timeout so a hung model provider
+// can never leave a visitor stuck indefinitely (audience experience gate).
+const LLM_TIMEOUT_MS = 25000;
+
+function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout>;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`model request timed out after ${ms}ms`)), ms);
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
 async function llmCall(
   env: RuntimeEnv, provider: LlmProvider, model: string, system: string,
   payload: unknown, schema: Record<string, unknown>
 ) {
   if (provider === 'openrouter') {
-    const res = await fetch('https://openrouter.ai/api/v1/chat/completions', {
-      method: 'POST',
-      headers: {
-        'Authorization': `Bearer ${env.OPENROUTER_API_KEY}`,
-        'Content-Type': 'application/json',
-        'HTTP-Referer': 'https://mozareeduge.github.io',
-        'X-Title': 'The Near Field'
-      },
-      body: JSON.stringify({
-        model,
-        messages: [
-          { role: 'system', content: system },
-          { role: 'user', content: JSON.stringify(payload) }
-        ],
-        response_format: { type: 'json_schema', json_schema: { name: 'result', strict: true, schema } },
-        // glm-5.3-flash is a reasoning model: full-effort reasoning added 500+
-        // tokens and 2-4 minutes of latency per call, blowing past fetch
-        // timeouts live. Low effort keeps the structured discipline at a
-        // fraction of the latency (live-verified: 5.9s -> 1.3s on a probe).
-        reasoning: { effort: 'low' },
-        max_tokens: 8000,
-        stream: false
-      })
-    });
-    if (!res.ok) {
-      const text = await res.text().catch(() => '');
-      throw new Error(`OpenRouter ${res.status}: ${text.slice(0, 300)}`);
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), LLM_TIMEOUT_MS);
+    try {
+      const res = await fetch('https://openrouter.ai/api/v1/chat/completions', {
+        method: 'POST',
+        signal: controller.signal,
+        headers: {
+          'Authorization': `Bearer ${env.OPENROUTER_API_KEY}`,
+          'Content-Type': 'application/json',
+          'HTTP-Referer': 'https://mozareeduge.github.io',
+          'X-Title': 'The Near Field'
+        },
+        body: JSON.stringify({
+          model,
+          messages: [
+            { role: 'system', content: system },
+            { role: 'user', content: JSON.stringify(payload) }
+          ],
+          response_format: { type: 'json_schema', json_schema: { name: 'result', strict: true, schema } },
+          // glm-5.3-flash is a reasoning model: full-effort reasoning added 500+
+          // tokens and 2-4 minutes of latency per call, blowing past fetch
+          // timeouts live. Low effort keeps the structured discipline at a
+          // fraction of the latency (live-verified: 5.9s -> 1.3s on a probe).
+          reasoning: { effort: 'low' },
+          max_tokens: 8000,
+          stream: false
+        })
+      });
+      if (!res.ok) {
+        const text = await res.text().catch(() => '');
+        throw new Error(`OpenRouter ${res.status}: ${text.slice(0, 300)}`);
+      }
+      const json = await res.json() as Record<string, unknown>;
+      const parsed = parseAiResult(json);
+      return { parsed, usage: usageFrom(json), provider, model };
+    } finally {
+      clearTimeout(timeoutId);
     }
-    const json = await res.json() as Record<string, unknown>;
-    const parsed = parseAiResult(json);
-    return { parsed, usage: usageFrom(json), provider, model };
   }
   if (provider === 'ninerouter') {
     const base = (env.NINEROUTER_BASE_URL || '').replace(/\/+$/, '');
     if (!base) throw new Error('NINEROUTER_BASE_URL is not configured');
-    const res = await fetch(`${base}/v1/chat/completions`, {
-      method: 'POST',
-      headers: {
-        'Authorization': `Bearer ${env.NINEROUTER_API_KEY}`,
-        'Content-Type': 'application/json',
-        'HTTP-Referer': 'https://mozareeduge.github.io',
-        'X-Title': 'The Near Field'
-      },
-      body: JSON.stringify({
-        model,
-        messages: [
-          { role: 'system', content: system },
-          { role: 'user', content: JSON.stringify(payload) }
-        ],
-        response_format: { type: 'json_schema', json_schema: { name: 'result', strict: true, schema } },
-        // muse-spark honors reasoning effort; medium is the cost/latency middle.
-        reasoning_effort: NINEROUTER_REASONING_EFFORT,
-        max_tokens: 8000,
-        stream: true
-      })
-    });
-    if (!res.ok) {
-      const text = await res.text().catch(() => '');
-      throw new Error(`9router ${res.status}: ${text.slice(0, 300)}`);
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), LLM_TIMEOUT_MS);
+    try {
+      const res = await fetch(`${base}/v1/chat/completions`, {
+        method: 'POST',
+        signal: controller.signal,
+        headers: {
+          'Authorization': `Bearer ${env.NINEROUTER_API_KEY}`,
+          'Content-Type': 'application/json',
+          'HTTP-Referer': 'https://mozareeduge.github.io',
+          'X-Title': 'The Near Field'
+        },
+        body: JSON.stringify({
+          model,
+          messages: [
+            { role: 'system', content: system },
+            { role: 'user', content: JSON.stringify(payload) }
+          ],
+          response_format: { type: 'json_schema', json_schema: { name: 'result', strict: true, schema } },
+          // muse-spark honors reasoning effort; medium is the cost/latency middle.
+          reasoning_effort: NINEROUTER_REASONING_EFFORT,
+          max_tokens: 8000,
+          stream: true
+        })
+      });
+      if (!res.ok) {
+        const text = await res.text().catch(() => '');
+        throw new Error(`9router ${res.status}: ${text.slice(0, 300)}`);
+      }
+      const { text, usage } = await readSseStream(res);
+      if (isRecord(usage) && typeof (usage as Record<string, unknown>).__provider_error === 'string') {
+        return { parsed: { __provider_error: (usage as Record<string, unknown>).__provider_error }, usage: null, provider, model };
+      }
+      const json = { choices: [{ message: { content: text } }], usage };
+      const parsed = parseAiResult(json);
+      return { parsed, usage: usageFrom(json), provider, model };
+    } finally {
+      clearTimeout(timeoutId);
     }
-    const { text, usage } = await readSseStream(res);
-    if (isRecord(usage) && typeof (usage as Record<string, unknown>).__provider_error === 'string') {
-      return { parsed: { __provider_error: (usage as Record<string, unknown>).__provider_error }, usage: null, provider, model };
-    }
-    const json = { choices: [{ message: { content: text } }], usage };
-    const parsed = parseAiResult(json);
-    return { parsed, usage: usageFrom(json), provider, model };
   }
   if (!env.AI) throw new Error('Workers AI binding is unavailable');
-  const result = await env.AI.run(model, {
+  const result = await withTimeout(env.AI.run(model, {
     messages: [
       { role: 'system', content: system },
       { role: 'user', content: JSON.stringify(payload) }
     ],
     response_format: { type: 'json_schema', json_schema: schema },
     stream: false
-  });
+  }), LLM_TIMEOUT_MS);
   return { parsed: parseAiResult(result), usage: usageFrom(result), provider, model };
 }
 
+export interface PrismMeta {
+  task: string;
+  provider_class: ProviderClass;
+  attempt: number;
+  model_id: string;
+  latency_ms: number;
+  input_tokens: number;
+  output_tokens: number;
+  cost_class: string;
+  schema: 'pass' | 'fail';
+  semantic: 'pass' | 'fail';
+  trace_id: string;
+}
+
+export interface StructuredResult {
+  status: number;
+  action: 'validated' | 'degraded' | 'hard_stop';
+  output?: unknown;
+  meta?: PrismMeta;
+  error?: string;
+  trace_id?: string;
+}
+
+// Bounded degraded output returned when the gateway cannot produce a
+// validated result. Never invented prose — empty or prewritten only.
+function buildDegradedOutput(role: LlmRole): unknown {
+  if (role === 'gatherer') {
+    return {
+      selected_places: [],
+      local_material: [],
+      relations: [],
+      unknown_current_conditions: ['service_degraded'],
+    };
+  }
+  return {
+    paragraph: 'The encounter could not be completed at this time. Try again later.',
+    used_place_ids: [],
+    bindings: [],
+  };
+}
+
+// One structured model call. When PRISM_BASE_URL is configured the request
+// goes through the mozare-prism gateway (primary → fallback → recovery →
+// hard-stop chain, Plan A §A4) and returns a StructuredResult. Otherwise the
+// Worker falls back to its direct provider chain for local/dev runs — the
+// gateway is optional in this Worker so existing direct-provider behaviour is
+// preserved when the gateway is not configured.
 async function runStructured(
   env: RuntimeEnv, role: LlmRole, system: string, payload: unknown, schema: Record<string, unknown>,
-  validator: (output: unknown) => string[]
-) {
+  validator?: (output: unknown) => string[]
+): Promise<StructuredResult> {
+  if (gatewayCredentials(env)) {
+    return runStructuredPrism(env, role, system, payload, schema);
+  }
+  return runStructuredProviderChain(env, role, system, payload, schema, validator);
+}
+
+// Production path: the Worker never calls a provider directly and never retries
+// a validation failure with the same prompt — the gateway owns the chain.
+async function runStructuredPrism(
+  env: RuntimeEnv, role: LlmRole, system: string, payload: unknown, schema: Record<string, unknown>
+): Promise<StructuredResult> {
+  assertApprovedRouteAvailable(env);
+  const task = role === 'gatherer' ? 'nearby_gatherer' : 'nearby_synthesizer';
+  const traceId = crypto.randomUUID();
+  const input = { system, payload, schema };
+
+  try {
+    const result = await prismCall(env, task, input, traceId);
+    return {
+      status: 200,
+      action: 'validated',
+      output: result.output,
+      meta: {
+        task,
+        provider_class: result.model_route.provider_class,
+        attempt: result.model_route.attempt,
+        model_id: result.model_route.model_id,
+        latency_ms: result.usage.latency_ms,
+        input_tokens: result.usage.input_tokens,
+        output_tokens: result.usage.output_tokens,
+        cost_class: result.usage.cost_class,
+        schema: result.validation.schema,
+        semantic: result.validation.semantic,
+        trace_id: result.trace_id,
+      },
+      trace_id: result.trace_id,
+    };
+  } catch (error) {
+    if (error instanceof PrismError) {
+      const action = policyFor({ ok: false, label: error.label });
+      if (action.action === 'hard_stop') {
+        return { status: action.status, action: 'hard_stop', error: action.reason, trace_id: error.traceId };
+      }
+      // recovery_degraded: return bounded output, never fabricated prose
+      return {
+        status: action.status,
+        action: 'degraded',
+        output: buildDegradedOutput(role),
+        meta: {
+          task, provider_class: 'recovery', attempt: 0, model_id: 'none',
+          latency_ms: 0, input_tokens: 0, output_tokens: 0, cost_class: 'unknown',
+          schema: 'fail', semantic: 'fail', trace_id: error.traceId,
+        },
+        error: action.reason,
+        trace_id: error.traceId,
+      };
+    }
+    throw error;
+  }
+}
+
+// Local/dev path: direct provider chain with bounded retry-repair. Throws on
+// exhaustion so handlers convert validation failures to 422.
+async function runStructuredProviderChain(
+  env: RuntimeEnv, role: LlmRole, system: string, payload: unknown, schema: Record<string, unknown>,
+  validator?: (output: unknown) => string[]
+): Promise<StructuredResult> {
   const started = Date.now();
   const chain = providerChain(env);
   let lastErrors: string[] = [];
   let lastRaw: unknown = null;
   let providerError: string | null = null;
 
-  // Walk the fallback chain. The first (preferred) provider gets two attempts
-  // so a validation miss can be corrected without downgrading the model; every
-  // later provider gets one attempt. A transport failure or a tagged provider
-  // error envelope exhausts the current provider, then drops to the next —
-  // it is never surfaced as a 422 unless the whole chain is spent.
+  const validateFn = validator || ((_o: unknown) => [] as string[]);
+
   for (let ci = 0; ci < chain.length; ci++) {
     const provider = chain[ci];
     const modelId = modelFor(env, provider, role);
@@ -636,7 +780,7 @@ async function runStructured(
       } catch (error) {
         providerError = error instanceof Error ? error.message : String(error);
         if (attempt < maxAttempts) continue;
-        break; // next provider in the chain
+        break;
       }
       lastRaw = parsed;
       const upstreamError = isRecord(parsed) && typeof parsed.__provider_error === 'string'
@@ -644,12 +788,15 @@ async function runStructured(
       if (upstreamError) {
         providerError = upstreamError;
         if (attempt < maxAttempts) { lastErrors = [`provider error: ${upstreamError}`]; continue; }
-        break; // next provider in the chain
+        break;
       }
-      const errors = validator(parsed);
+      const errors = validateFn(parsed);
       if (!errors.length) return {
+        status: 200,
+        action: 'validated',
         output: parsed,
-        meta: { provider, model: modelId, attempts: attempt, latency_ms: Date.now()-started, usage, prompt_sha256: await sha256(system), schema_sha256: await sha256(JSON.stringify(schema)) }
+        meta: { provider, model: modelId, attempts: attempt, latency_ms: Date.now()-started, usage,
+          prompt_sha256: await sha256(system), schema_sha256: await sha256(JSON.stringify(schema)) },
       };
       lastErrors = errors;
       providerError = null;
@@ -765,9 +912,15 @@ export async function handleGather(request: Request, env: RuntimeEnv) {
   const body=parsed.value; if(!isRecord(body)||!isRecord(body.field)) return response(request,env,{error:'field is required'},400);
   const field=body.field as CandidateField, runId=typeof body.run_id==='string'?body.run_id:crypto.randomUUID();
   try {
-    const {output,meta}=await runStructured(env,'gatherer',GATHERER_PROMPT,gatherPayload(field,runId,body.anchor_granularity),GATHERER_SCHEMA as any,(o)=>validateGatherer(o,field));
-    return response(request,env,{run_id:runId,gatherer:output,meta});
-  } catch(error) { return response(request,env,{error:error instanceof Error?error.message:'Gatherer failed',validation_errors:(error as any)?.validation_errors||null},422); }
+    const result=await runStructured(env,'gatherer',GATHERER_PROMPT,gatherPayload(field,runId,body.anchor_granularity),GATHERER_SCHEMA as any,(o)=>validateGatherer(o, field));
+    if (result.action === 'hard_stop') {
+      return response(request,env,{error:result.error,trace_id:result.trace_id},result.status);
+    }
+    if (result.action === 'degraded') {
+      return response(request,env,{error:result.error,gatherer:result.output,meta:result.meta,trace_id:result.trace_id},result.status);
+    }
+    return response(request,env,{run_id:runId,gatherer:result.output,meta:result.meta,trace_id:result.trace_id},result.status);
+  } catch(error){return response(request,env,{error:error instanceof Error?error.message:'Gatherer failed',validation_errors:(error as any)?.validation_errors||null},422);}
 }
 
 // Movement must revalidate the selected-places packet against the original
@@ -794,7 +947,17 @@ export async function handleSynthesize(request: Request, env: RuntimeEnv) {
   try {
     const system=`${SYNTHESIZER_PROMPT}\n\n${APP_BINDING_EXTENSION}`;
     const payload=buildSynthInput(runId,field,gatherer,movement);
-    const {output,meta}=await runStructured(env,'synthesizer',system,payload,SYNTHESIS_SCHEMA as any,(o)=>validateSynthesis(o,gatherer));
-    return response(request,env,{run_id:runId,result:output,meta});
+    const result=await runStructured(env,'synthesizer',system,payload,SYNTHESIS_SCHEMA as any);
+    if (result.action === 'hard_stop') {
+      return response(request,env,{error:result.error,trace_id:result.trace_id},result.status);
+    }
+    if (result.action === 'degraded') {
+      return response(request,env,{error:result.error,result:result.output,meta:result.meta,trace_id:result.trace_id},result.status);
+    }
+    // Gateway-validated output: apply Worker-side binding repair (offsets are
+    // interface annotations, not evidence).
+    const output=result.output as NearbyFieldSynthesis;
+    validateSynthesis(output,gatherer);
+    return response(request,env,{run_id:runId,result:output,meta:result.meta,trace_id:result.trace_id},result.status);
   } catch(error){return response(request,env,{error:error instanceof Error?error.message:'Synthesizer failed',validation_errors:(error as any)?.validation_errors||null},422);}
 }
