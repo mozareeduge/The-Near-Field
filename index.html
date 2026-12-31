@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="theme-color" content="#0B0C0C" />
+    <!--
+      GitHub Pages serves only static files -- it does not honor the
+      Cloudflare-Pages-style `_headers` file in apps/web/public (that file
+      still applies if this app is ever deployed to Cloudflare Pages
+      instead). A <meta http-equiv> CSP is the only enforcement mechanism
+      GitHub Pages supports, and it cannot carry every directive: no
+      frame-ancestors (silently ignored by the HTML spec in a meta tag),
+      no X-Frame-Options, X-Content-Type-Options, or Referrer-Policy
+      equivalent at all. Those response-header-only protections are a real,
+      unclosable gap on GitHub Pages -- see KNOWN_LIMITS.md.
+      https://nearby-field-r2.mozareeduge.workers.dev is replaced by Vite at build time from the
+      VITE_API_BASE env var (see .github/workflows/deploy-pages.yml); it
+      must be the deployed Worker's origin with no trailing slash.
+    -->
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https://tiles.openfreemap.org https://api.maptiler.com; font-src 'self'; connect-src 'self' https://tiles.openfreemap.org https://api.maptiler.com https://nearby-field-r2.mozareeduge.workers.dev; worker-src 'self' blob:; base-uri 'none'; form-action 'none'; object-src 'none'" />
+    <title>The Near Field</title>
+    <meta name="author" content="Mohammad Zare (Mozare)" />
+    <meta name="description" content="Choose a place. A language model writes one English paragraph from nearby places recorded in English Wikipedia. A map and literary work by Mohammad Zare (Mozare)." />
+    <link rel="canonical" href="https://mozareeduge.github.io/The-Near-Field/" />
+    <meta property="og:type" content="website" />
+    <meta property="og:title" content="The Near Field · Mohammad Zare (Mozare)" />
+    <meta property="og:description" content="Choose a point on a map and read one paragraph drawn from nearby places recorded in English Wikipedia." />
+    <meta property="og:url" content="https://mozareeduge.github.io/The-Near-Field/" />
+    <meta property="og:image" content="https://mozareeduge.github.io/The-Near-Field/near-field.png" />
+    <meta property="og:image:alt" content="The Near Field by Mohammad Zare (Mozare)" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <script type="module" crossorigin src="./assets/index-CaEuHIJt.js"></script>
+    <link rel="modulepreload" crossorigin href="./assets/maplibre-DX-unEoD.js">
+    <link rel="stylesheet" crossorigin href="./assets/index-CC4Xd6_n.css">
+  </head>
+  <body>
+    <div id="root"></div>
+  </body>
+</html>
